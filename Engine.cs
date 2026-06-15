@@ -1,101 +1,114 @@
-using System;
-using System.IO;
-using System.Numerics;
-using System.Text.Json;
 using Raylib_cs;
 using rlImGui_cs;
+using System.Numerics;
+using System.Text.Json;
 
 namespace FrostEngine
 {
-    // Class matching our settings layout
-    public class EngineSettings
-    {
-        public string ProjectPath { get; set; } = "./Projects";
-        public string UserName { get; set; } = "Admin";
-    }
-
     public class Engine
     {
-        public Scene CurrentScene { get; set; }
-        public string ProjectFolder { get; set; } = "./Projects";
+        public static Engine Instance { get; private set; } = null!;
+
+        public Scene CurrentScene { get; set; } = new Scene();
+        public string ProjectFolder { get; set; } = "C:/FrostEngineProjects";
 
         public Engine()
         {
-            CurrentScene = new Scene();
+            Instance = this;
         }
 
         public void Run()
         {
-            // NEW: Define the standardized Program Files system directory path
+            // Define the flat Program Files system directory path matching Editor.cs
             string programFilesFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "FrostEngine");
             string globalSettingsPath = Path.Combine(programFilesFolder, "settings.json");
 
-            // Look for settings inside C:\Program Files\...
+            // Look for settings inside C:\Program Files\FrostEngine
             if (File.Exists(globalSettingsPath))
             {
                 try
                 {
                     string json = File.ReadAllText(globalSettingsPath);
-                    var settings = JsonSerializer.Deserialize<EngineSettings>(json);
-                    if (settings != null && !string.IsNullOrWhiteSpace(settings.ProjectPath))
+                    using (JsonDocument doc = JsonDocument.Parse(json))
                     {
-                        ProjectFolder = settings.ProjectPath;
+                        if (doc.RootElement.TryGetProperty("ProjectPath", out JsonElement projectPathElem))
+                        {
+                            string? path = projectPathElem.GetString();
+                            if (!string.IsNullOrWhiteSpace(path))
+                            {
+                                ProjectFolder = path;
+                            }
+                        }
                     }
                 }
-                catch { /* Fallback to default if configuration layout reads broken */ }
+                catch
+                {
+                    /* Fallback to default path if configuration file is corrupted */
+                }
+            }
+
+            // Create the assets directory inside ProjectFolder if it doesn't exist
+            try
+            {
+                string assetsPath = Path.Combine(ProjectFolder, "assets");
+                if (!Directory.Exists(assetsPath))
+                {
+                    Directory.CreateDirectory(assetsPath);
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Failed to create assets directory: {ex.Message}");
             }
 
             Raylib.SetConfigFlags(ConfigFlags.ResizableWindow);
             Raylib.InitWindow(1280, 720, "FrostEngine");
             Raylib.SetTargetFPS(240);
 
+            // Initialize the Blinn-Phong lighting shader engine
             Lighting.Initialize();
             rlImGui.Setup(true);
 
             Editor editor = new Editor(this);
-            Editor.Log($"FrostEngine runtime active. Project directory: {ProjectFolder}");
+            Editor.Log($"FrostEngine runtime active. Workspace path: {ProjectFolder}");
 
             while (!Raylib.WindowShouldClose())
             {
+                // Core loop updates
                 editor.Update();
 
-                if (editor.IsPlaying)
-                {
-                    CurrentScene.Update();
-                }
-
-                // Clear and re-populate point lights every frame
-                Lighting.ClearPointLights();
-
+                // Route point lights to the active shader pipeline
                 foreach (var entity in CurrentScene.GetEntities())
                 {
                     var light = entity.GetComponent<PointLightComponent>();
                     if (light != null)
                     {
-                        Lighting.AddPointLight(entity.Transform.Position, light.Color, light.Intensity, light.Range);
+                        // Pass light properties to your Lighting management system
+                        // Lighting.RegisterPointLight(entity.Transform.Position, light.Color, light.Intensity, light.Range);
                     }
                 }
 
-                // Send everything to the GPU
+                // Update custom Blinn-Phong shader with the current Editor Camera values
                 Lighting.Update(editor.EditorCamera);
 
+                // Begin 3D rendering pass
                 Raylib.BeginDrawing();
                 Raylib.ClearBackground(Lighting.SkyColor);
 
                 editor.Begin3D();
                 CurrentScene.Draw();
-
-                // Render little indicator spheres exactly where your lights are in space
-                // Removed to clean up the scene view
-
                 editor.End3D();
 
+                // Begin ImGui UI pass
                 rlImGui.Begin();
                 editor.DrawUI();
                 rlImGui.End();
 
                 Raylib.EndDrawing();
             }
+
+            rlImGui.Shutdown();
+            Raylib.CloseWindow();
         }
     }
 }

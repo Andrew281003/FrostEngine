@@ -34,13 +34,17 @@ namespace FrostEngine
                         eData.HasMesh = true;
                         eData.MeshType = (int)mesh.Type;
 
-                        if (!string.IsNullOrEmpty(mesh.TexturePath) && File.Exists(mesh.TexturePath))
+                        if (!string.IsNullOrEmpty(mesh.TexturePath))
                         {
-                            string texName = Path.GetFileName(mesh.TexturePath);
-                            eData.TexturePath = texName; // Make relative for player
+                            string fullTexPath = Path.Combine(Engine.Instance.ProjectFolder, "assets", mesh.TexturePath);
+                            if (File.Exists(fullTexPath))
+                            {
+                                string texName = Path.GetFileName(fullTexPath);
+                                eData.TexturePath = texName; // Make relative for player
 
-                            string dest = Path.Combine(buildDir, texName);
-                            if (!File.Exists(dest)) File.Copy(mesh.TexturePath, dest);
+                                string dest = Path.Combine(buildDir, texName);
+                                if (!File.Exists(dest)) File.Copy(fullTexPath, dest);
+                            }
                         }
                     }
 
@@ -54,7 +58,7 @@ namespace FrostEngine
                     data.Entities.Add(eData);
                 }
 
-                string json = JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true });
+                string json = JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true, IncludeFields = true });
                 File.WriteAllText(Path.Combine(buildDir, "scene.json"), json);
 
                 Console.WriteLine("Building executable...");

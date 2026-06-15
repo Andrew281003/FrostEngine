@@ -1,9 +1,5 @@
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Numerics;
+using System.Text.Json;
 
 namespace FrostEngine
 {
@@ -18,14 +14,14 @@ namespace FrostEngine
         public Vector3 Position { get; set; }
         public Vector3 Rotation { get; set; }
         public Vector3 Scale { get; set; }
-        
+
         public bool HasMesh { get; set; }
         public int MeshType { get; set; }
         public string TexturePath { get; set; } = string.Empty;
-        
+
         public bool HasScript { get; set; }
         public string ScriptCode { get; set; } = string.Empty;
-        
+
         public bool HasLight { get; set; }
         public Vector3 LightColor { get; set; }
         public float LightIntensity { get; set; }
@@ -52,7 +48,7 @@ namespace FrostEngine
                 {
                     eData.HasMesh = true;
                     eData.MeshType = (int)mesh.Type;
-                    eData.TexturePath = mesh.TexturePath;
+                    eData.TexturePath = mesh.TexturePath ?? string.Empty;
                 }
 
                 var script = ent.GetComponent<ScriptComponent>();
@@ -74,7 +70,7 @@ namespace FrostEngine
                 data.Entities.Add(eData);
             }
 
-            string json = JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true });
+            string json = JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true, IncludeFields = true });
             File.WriteAllText(path, json);
         }
 
@@ -83,8 +79,8 @@ namespace FrostEngine
             if (!File.Exists(path)) return new Scene();
 
             string json = File.ReadAllText(path);
-            SceneData? data = JsonSerializer.Deserialize<SceneData>(json);
-            
+            SceneData? data = JsonSerializer.Deserialize<SceneData>(json, new JsonSerializerOptions { IncludeFields = true });
+
             Scene scene = new Scene();
             if (data?.Entities != null)
             {
@@ -93,7 +89,7 @@ namespace FrostEngine
                     Entity ent = new Entity(eData.Name);
                     ent.Transform.Position = eData.Position;
                     ent.Transform.Rotation = eData.Rotation;
-                    ent.Transform.Scale = eData.Scale;
+                    ent.Transform.Scale = eData.Scale == Vector3.Zero ? Vector3.One : eData.Scale;
 
                     if (eData.HasMesh)
                     {
@@ -124,83 +120,82 @@ namespace FrostEngine
             return scene;
         }
 
-        // Paste this inside the SceneSerializer class
-                public static void SavePrefab(Entity entity, string path)
+        public static void SavePrefab(Entity entity, string path)
+        {
+            var eData = new EntityData
+            {
+                Name = entity.Name,
+                Position = entity.Transform.Position,
+                Rotation = entity.Transform.Rotation,
+                Scale = entity.Transform.Scale
+            };
+
+            var mesh = entity.GetComponent<MeshRendererComponent>();
+            if (mesh != null)
+            {
+                eData.HasMesh = true;
+                eData.MeshType = (int)mesh.Type;
+                eData.TexturePath = mesh.TexturePath ?? string.Empty;
+            }
+
+            var script = entity.GetComponent<ScriptComponent>();
+            if (script != null)
+            {
+                eData.HasScript = true;
+                eData.ScriptCode = script.ScriptCode;
+            }
+
+            var light = entity.GetComponent<PointLightComponent>();
+            if (light != null)
+            {
+                eData.HasLight = true;
+                eData.LightColor = light.Color;
+                eData.LightIntensity = light.Intensity;
+                eData.LightRange = light.Range;
+            }
+
+            string json = JsonSerializer.Serialize(eData, new JsonSerializerOptions { WriteIndented = true, IncludeFields = true });
+            File.WriteAllText(path, json);
+        }
+
+        public static Entity LoadPrefab(string path)
+        {
+            if (!File.Exists(path)) return new Entity("Broken Prefab");
+
+            string json = File.ReadAllText(path);
+            EntityData? eData = JsonSerializer.Deserialize<EntityData>(json, new JsonSerializerOptions { IncludeFields = true });
+
+            Entity ent = new Entity(eData?.Name ?? "New Prefab");
+            if (eData != null)
+            {
+                ent.Transform.Position = eData.Position;
+                ent.Transform.Rotation = eData.Rotation;
+                ent.Transform.Scale = eData.Scale == Vector3.Zero ? Vector3.One : eData.Scale;
+
+                if (eData.HasMesh)
                 {
-                    var eData = new EntityData
-                    {
-                        Name = entity.Name,
-                        Position = entity.Transform.Position,
-                        Rotation = entity.Transform.Rotation,
-                        Scale = entity.Transform.Scale
-                    };
-        
-                    var mesh = entity.GetComponent<MeshRendererComponent>();
-                    if (mesh != null)
-                    {
-                        eData.HasMesh = true;
-                        eData.MeshType = (int)mesh.Type;
-                        eData.TexturePath = mesh.TexturePath;
-                    }
-        
-                    var script = entity.GetComponent<ScriptComponent>();
-                    if (script != null)
-                    {
-                        eData.HasScript = true;
-                        eData.ScriptCode = script.ScriptCode;
-                    }
-        
-                    var light = entity.GetComponent<PointLightComponent>();
-                    if (light != null)
-                    {
-                        eData.HasLight = true;
-                        eData.LightColor = light.Color;
-                        eData.LightIntensity = light.Intensity;
-                        eData.LightRange = light.Range;
-                    }
-        
-                    string json = JsonSerializer.Serialize(eData, new JsonSerializerOptions { WriteIndented = true });
-                    File.WriteAllText(path, json);
+                    var mesh = new MeshRendererComponent((MeshType)eData.MeshType);
+                    mesh.TexturePath = eData.TexturePath;
+                    ent.AddComponent(mesh);
                 }
-        
-                public static Entity LoadPrefab(string path)
+
+                if (eData.HasScript)
                 {
-                    if (!File.Exists(path)) return new Entity("Broken Prefab");
-        
-                    string json = File.ReadAllText(path);
-                    EntityData? eData = JsonSerializer.Deserialize<EntityData>(json);
-                    
-                    Entity ent = new Entity(eData?.Name ?? "New Prefab");
-                    if (eData != null)
-                    {
-                        ent.Transform.Position = eData.Position;
-                        ent.Transform.Rotation = eData.Rotation;
-                        ent.Transform.Scale = eData.Scale;
-        
-                        if (eData.HasMesh)
-                        {
-                            var mesh = new MeshRendererComponent((MeshType)eData.MeshType);
-                            mesh.TexturePath = eData.TexturePath;
-                            ent.AddComponent(mesh);
-                        }
-        
-                        if (eData.HasScript)
-                        {
-                            var script = new ScriptComponent();
-                            script.ScriptCode = eData.ScriptCode;
-                            ent.AddComponent(script);
-                        }
-        
-                        if (eData.HasLight)
-                        {
-                            var light = new PointLightComponent();
-                            light.Color = eData.LightColor;
-                            light.Intensity = eData.LightIntensity;
-                            light.Range = eData.LightRange;
-                            ent.AddComponent(light);
-                        }
-                    }
-                    return ent;
+                    var script = new ScriptComponent();
+                    script.ScriptCode = eData.ScriptCode;
+                    ent.AddComponent(script);
                 }
+
+                if (eData.HasLight)
+                {
+                    var light = new PointLightComponent();
+                    light.Color = eData.LightColor;
+                    light.Intensity = eData.LightIntensity;
+                    light.Range = eData.LightRange;
+                    ent.AddComponent(light);
+                }
+            }
+            return ent;
+        }
     }
 }
