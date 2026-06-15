@@ -1,11 +1,7 @@
-using System;
-using System.Numerics;
-using System.Linq;
-using System.IO;
-using System.Collections.Generic;
-using Raylib_cs;
-using rlImGui_cs;
 using ImGuiNET;
+using Raylib_cs;
+using System.Numerics;
+using System.Text.Json;
 
 namespace FrostEngine
 {
@@ -27,11 +23,21 @@ namespace FrostEngine
 
     public class Editor
     {
+        // Rebindable Input Preferences 🎹
+        private KeyboardKey keyTranslate = KeyboardKey.W;
+        private KeyboardKey keyRotate = KeyboardKey.E;
+        private KeyboardKey keyScale = KeyboardKey.R;
+        private KeyboardKey keyFocus = KeyboardKey.F;
+        private KeyboardKey keyDelete = KeyboardKey.Delete;
+
         private Engine engine;
         private Entity? selectedEntity;
-
         public bool IsPlaying { get; private set; } = false;
+
+        // Your existing private field:
         private Camera3D editorCamera;
+
+        // FIX: Add this public property accessor right here!
         public Camera3D EditorCamera => editorCamera;
 
         private bool isDragging = false;
@@ -39,33 +45,30 @@ namespace FrostEngine
         private bool showConsoleLog = false; // Optional layout toggle
         private bool isLooking = false;
         private Vector2 savedMousePos;
-        private Vector3 dragOffset = Vector3.Zero;
-        private bool isRotatingGizmo = false;
-        private bool isScalingGizmo = false;
         private bool themeSet = false;
         private string saveSceneName = "my_scene.json";
 
         private enum GizmoAxis { None, X, Y, Z }
         private GizmoAxis activeAxis = GizmoAxis.None;
 
-        // FIXED: Kept exactly one clean declaration pair for your wizard inputs!
+        // Gizmo structural mode properties to track multi-hotkey transforms
+        private enum GizmoMode { Translate, Rotate, Scale }
+        private GizmoMode currentGizmoMode = GizmoMode.Translate;
+
+        private Vector3 gizmoOffset = Vector3.Zero;
+        private Vector3 originalTransformValue = Vector3.Zero;
+
+        // Exactly one clean layout tracking pair for workspace customization wizard
         private string wizardPathInput = "C:/FrostEngineProjects";
         private string wizardNameInput = "Developer";
-        private string errorMessage = ""; 
+        private string errorMessage = "";
+        private float cameraSpeed = 0.2f; // Pinned flight slider property controls
+
+        // Entity duplication template variable container
+        private Entity? copiedEntity = null;
 
         // Custom Embedded Console Log Storage
         private static List<string> logMessages = new List<string> { "FrostEngine initialized successfully." };
-
-        public Editor(Engine engine)
-        {
-            this.engine = engine;
-            editorCamera = new Camera3D();
-            editorCamera.Position = new Vector3(5, 5, 5);
-            editorCamera.Target = new Vector3(0, 0, 0);
-            editorCamera.Up = new Vector3(0, 1, 0);
-            editorCamera.FovY = 45.0f;
-            editorCamera.Projection = CameraProjection.Perspective;
-        }
 
         public static void Log(string message)
         {
@@ -131,8 +134,8 @@ namespace FrostEngine
                         rotation.X = delta.X * 0.1f;
                         rotation.Y = delta.Y * 0.1f;
 
-                        float speed = 0.2f;
-                        if (Raylib.IsKeyDown(KeyboardKey.LeftShift)) speed = 0.6f;
+                        float speed = cameraSpeed;
+                        if (Raylib.IsKeyDown(KeyboardKey.LeftShift)) speed = cameraSpeed * 3.0f;
 
                         if (Raylib.IsKeyDown(KeyboardKey.W)) movement.X = speed;
                         if (Raylib.IsKeyDown(KeyboardKey.S)) movement.X = -speed;
@@ -150,6 +153,13 @@ namespace FrostEngine
                 }
                 else
                 {
+                    // GLOBAL SAFETY DRAG LOCK RESET: Clears state the millisecond cursor unclicks
+                    if (!Raylib.IsMouseButtonDown(MouseButton.Left))
+                    {
+                        isDragging = false;
+                        activeAxis = GizmoAxis.None;
+                    }
+
                     if (!ImGui.GetIO().WantCaptureMouse)
                     {
                         Ray ray = Raylib.GetScreenToWorldRay(Raylib.GetMousePosition(), editorCamera);
@@ -161,43 +171,38 @@ namespace FrostEngine
                             {
                                 Vector3 pos = selectedEntity.Transform.Position;
 
-                                // Tight bounding boxes around the arrows for accurate collision selection
                                 BoundingBox boxX = new BoundingBox(pos + new Vector3(0.1f, -0.1f, -0.1f), pos + new Vector3(2.5f, 0.1f, 0.1f));
                                 BoundingBox boxY = new BoundingBox(pos + new Vector3(-0.1f, 0.1f, -0.1f), pos + new Vector3(0.1f, 2.5f, 0.1f));
                                 BoundingBox boxZ = new BoundingBox(pos + new Vector3(-0.1f, -0.1f, 0.1f), pos + new Vector3(0.1f, 0.1f, 2.5f));
 
-                                if (Raylib.GetRayCollisionBox(ray, boxX).Hit) { activeAxis = GizmoAxis.X; isDragging = true; hitGizmo = true; }
-                                else if (Raylib.GetRayCollisionBox(ray, boxY).Hit) { activeAxis = GizmoAxis.Y; isDragging = true; hitGizmo = true; }
-                                else if (Raylib.GetRayCollisionBox(ray, boxZ).Hit) { activeAxis = GizmoAxis.Z; isDragging = true; hitGizmo = true; }
+                                RayCollision colX = Raylib.GetRayCollisionBox(ray, boxX);
+                                RayCollision colY = Raylib.GetRayCollisionBox(ray, boxY);
+                                RayCollision colZ = Raylib.GetRayCollisionBox(ray, boxZ);
 
-                                // SUCCESS: Calculate initial drag offset to prevent instant snapping jumps!
-                                if (hitGizmo)
+                                if (colX.Hit || colY.Hit || colZ.Hit)
                                 {
-                                    isRotatingGizmo = Raylib.IsKeyDown(KeyboardKey.LeftShift);
-                                    isScalingGizmo = Raylib.IsKeyDown(KeyboardKey.LeftControl);
-                                    
-                                    if (!isRotatingGizmo && !isScalingGizmo)
+                                    isDragging = true;
+                                    hitGizmo = true;
+
+                                    // FIX: Respect the persistent gizmo mode selected via hotkeys! 📐
+                                    if (currentGizmoMode == GizmoMode.Scale)
                                     {
-                                        float t = 0;
-                                        if (activeAxis == GizmoAxis.X || activeAxis == GizmoAxis.Z)
-                                        {
-                                            if (MathF.Abs(ray.Direction.Y) > 0.0001f)
-                                            {
-                                                t = (pos.Y - ray.Position.Y) / ray.Direction.Y;
-                                                Vector3 initialHitPoint = ray.Position + ray.Direction * t;
-                                                dragOffset = pos - initialHitPoint; 
-                                            }
-                                        }
-                                        else if (activeAxis == GizmoAxis.Y)
-                                        {
-                                            if (MathF.Abs(ray.Direction.Z) > 0.0001f)
-                                            {
-                                                t = (pos.Z - ray.Position.Z) / ray.Direction.Z;
-                                                Vector3 initialHitPoint = ray.Position + ray.Direction * t;
-                                                dragOffset = pos - initialHitPoint;
-                                            }
-                                        }
+                                        originalTransformValue = selectedEntity.Transform.Scale;
                                     }
+                                    else if (currentGizmoMode == GizmoMode.Rotate)
+                                    {
+                                        originalTransformValue = selectedEntity.Transform.Rotation;
+                                    }
+                                    else
+                                    {
+                                        currentGizmoMode = GizmoMode.Translate; // Default fallback
+                                        originalTransformValue = selectedEntity.Transform.Position;
+                                    }
+
+                                    // Map grab delta collision vectors safely to stop warping displacements
+                                    if (colX.Hit) { activeAxis = GizmoAxis.X; gizmoOffset = colX.Point; }
+                                    else if (colY.Hit) { activeAxis = GizmoAxis.Y; gizmoOffset = colY.Point; }
+                                    else if (colZ.Hit) { activeAxis = GizmoAxis.Z; gizmoOffset = colZ.Point; }
                                 }
                             }
 
@@ -217,76 +222,170 @@ namespace FrostEngine
                                     }
                                 }
                                 selectedEntity = closestEntity;
-                                activeAxis = GizmoAxis.None;
                             }
                         }
                     }
 
-                    if (isDragging && selectedEntity != null)
+                    // Handles active transformations mapping matching active selections
+                    if (isDragging && selectedEntity != null && activeAxis != GizmoAxis.None)
                     {
-                        if (Raylib.IsMouseButtonDown(MouseButton.Left))
+                        Ray ray = Raylib.GetScreenToWorldRay(Raylib.GetMousePosition(), editorCamera);
+                        float t = 0;
+                        Vector3 hitPoint = Vector3.Zero;
+
+                        if (activeAxis == GizmoAxis.X || activeAxis == GizmoAxis.Z)
                         {
-                            if (isRotatingGizmo)
+                            if (MathF.Abs(ray.Direction.Y) > 0.0001f)
                             {
-                                Vector2 mouseDelta = Raylib.GetMouseDelta();
-                                float rotSpeed = 0.5f;
-                                if (activeAxis == GizmoAxis.X) selectedEntity.Transform.Rotation.X += mouseDelta.Y * rotSpeed;
-                                if (activeAxis == GizmoAxis.Y) selectedEntity.Transform.Rotation.Y += mouseDelta.X * rotSpeed;
-                                if (activeAxis == GizmoAxis.Z) selectedEntity.Transform.Rotation.Z -= mouseDelta.Y * rotSpeed;
-                            }
-                            else if (isScalingGizmo)
-                            {
-                                Vector2 mouseDelta = Raylib.GetMouseDelta();
-                                float scaleSpeed = 0.02f;
-                                if (activeAxis == GizmoAxis.X) selectedEntity.Transform.Scale.X += mouseDelta.X * scaleSpeed;
-                                if (activeAxis == GizmoAxis.Y) selectedEntity.Transform.Scale.Y -= mouseDelta.Y * scaleSpeed;
-                                if (activeAxis == GizmoAxis.Z) selectedEntity.Transform.Scale.Z -= mouseDelta.Y * scaleSpeed;
-                                
-                                // Prevent negative scale flip
-                                if (selectedEntity.Transform.Scale.X < 0.01f) selectedEntity.Transform.Scale.X = 0.01f;
-                                if (selectedEntity.Transform.Scale.Y < 0.01f) selectedEntity.Transform.Scale.Y = 0.01f;
-                                if (selectedEntity.Transform.Scale.Z < 0.01f) selectedEntity.Transform.Scale.Z = 0.01f;
-                            }
-                            else
-                            {
-                                Ray ray = Raylib.GetScreenToWorldRay(Raylib.GetMousePosition(), editorCamera);
-                                float t = 0;
-                                Vector3 hitPoint = Vector3.Zero;
-
-                                if (activeAxis == GizmoAxis.X || activeAxis == GizmoAxis.Z)
-                                {
-                                    if (MathF.Abs(ray.Direction.Y) > 0.0001f)
-                                    {
-                                        // Use the entity's *current* position anchor to evaluate the plane intersection line
-                                        t = (selectedEntity.Transform.Position.Y - ray.Position.Y) / ray.Direction.Y;
-                                        hitPoint = ray.Position + ray.Direction * t;
-
-                                        // Apply new ray projection coordinate alongside our pre-calculated click offset handle
-                                        if (activeAxis == GizmoAxis.X) selectedEntity.Transform.Position.X = hitPoint.X + dragOffset.X;
-                                        if (activeAxis == GizmoAxis.Z) selectedEntity.Transform.Position.Z = hitPoint.Z + dragOffset.Z;
-                                    }
-                                }
-                                else if (activeAxis == GizmoAxis.Y)
-                                {
-                                    if (MathF.Abs(ray.Direction.Z) > 0.0001f)
-                                    {
-                                        t = (selectedEntity.Transform.Position.Z - ray.Position.Z) / ray.Direction.Z;
-                                        hitPoint = ray.Position + ray.Direction * t;
-                                        selectedEntity.Transform.Position.Y = hitPoint.Y + dragOffset.Y;
-                                    }
-                                }
+                                t = (originalTransformValue.Y - ray.Position.Y) / ray.Direction.Y;
+                                if (currentGizmoMode == GizmoMode.Translate) t = (selectedEntity.Transform.Position.Y - ray.Position.Y) / ray.Direction.Y;
+                                hitPoint = ray.Position + ray.Direction * t;
                             }
                         }
-                        else
+                        else if (activeAxis == GizmoAxis.Y)
                         {
-                            isDragging = false;
-                            activeAxis = GizmoAxis.None;
+                            if (MathF.Abs(ray.Direction.Z) > 0.0001f)
+                            {
+                                t = (selectedEntity.Transform.Position.Z - ray.Position.Z) / ray.Direction.Z;
+                                hitPoint = ray.Position + ray.Direction * t;
+                            }
+                        }
+
+                        Vector3 deltaMove = hitPoint - gizmoOffset;
+
+                        if (currentGizmoMode == GizmoMode.Translate)
+                        {
+                            if (activeAxis == GizmoAxis.X) selectedEntity.Transform.Position.X = originalTransformValue.X + deltaMove.X;
+                            if (activeAxis == GizmoAxis.Y) selectedEntity.Transform.Position.Y = originalTransformValue.Y + deltaMove.Y;
+                            if (activeAxis == GizmoAxis.Z) selectedEntity.Transform.Position.Z = originalTransformValue.Z + deltaMove.Z;
+                        }
+                        else if (currentGizmoMode == GizmoMode.Scale)
+                        {
+                            float scaleDelta = (activeAxis == GizmoAxis.X) ? deltaMove.X : (activeAxis == GizmoAxis.Y ? deltaMove.Y : deltaMove.Z);
+                            if (activeAxis == GizmoAxis.X) selectedEntity.Transform.Scale.X = MathF.Max(0.01f, originalTransformValue.X + scaleDelta);
+                            if (activeAxis == GizmoAxis.Y) selectedEntity.Transform.Scale.Y = MathF.Max(0.01f, originalTransformValue.Y + scaleDelta);
+                            if (activeAxis == GizmoAxis.Z) selectedEntity.Transform.Scale.Z = MathF.Max(0.01f, originalTransformValue.Z + scaleDelta);
+                        }
+                        else if (currentGizmoMode == GizmoMode.Rotate)
+                        {
+                            float rotationDelta = ((activeAxis == GizmoAxis.X) ? deltaMove.X : (activeAxis == GizmoAxis.Y ? deltaMove.Y : deltaMove.Z)) * 45.0f;
+                            if (activeAxis == GizmoAxis.X) selectedEntity.Transform.Rotation.X = originalTransformValue.X + rotationDelta;
+                            if (activeAxis == GizmoAxis.Y) selectedEntity.Transform.Rotation.Y = originalTransformValue.Y + rotationDelta;
+                            if (activeAxis == GizmoAxis.Z) selectedEntity.Transform.Rotation.Z = originalTransformValue.Z + rotationDelta;
+                        }
+                    }
+
+                    // KEYBOARD HOTKEY SHORTCUT & UX SUBSYSTEM 🎹
+                    if (!ImGui.GetIO().WantCaptureKeyboard && Raylib.IsWindowFocused())
+                    {
+                        // --- GIZMO MODE SELECTION HOTKEYS ---
+                        if (Raylib.IsKeyPressed(keyTranslate))
+                        {
+                            currentGizmoMode = GizmoMode.Translate;
+                            Log("Gizmo Mode: Translate 🗺️");
+                        }
+                        if (Raylib.IsKeyPressed(keyRotate))
+                        {
+                            currentGizmoMode = GizmoMode.Rotate;
+                            Log("Gizmo Mode: Rotate 🔄");
+                        }
+                        if (Raylib.IsKeyPressed(keyScale))
+                        {
+                            currentGizmoMode = GizmoMode.Scale;
+                            Log("Gizmo Mode: Scale 📐");
+                        }
+
+                        // --- QUICK CAMERA FOCUS ---
+                        if (Raylib.IsKeyPressed(keyFocus) && selectedEntity != null)
+                        {
+                            editorCamera.Target = selectedEntity.Transform.Position;
+                            editorCamera.Position = selectedEntity.Transform.Position - new Vector3(4, -4, 4);
+                            Log($"Focused camera on entity: '{selectedEntity.Name}' 🔍");
+                        }
+
+                        // --- QUICK DELETE OBJECT ---
+                        if (Raylib.IsKeyPressed(keyDelete) && selectedEntity != null)
+                        {
+                            Log($"Removed Entity: '{selectedEntity.Name}' 🗑️");
+                            engine.CurrentScene.RemoveEntity(selectedEntity);
+                            selectedEntity = null;
+                        }
+
+                        // --- DUPLICATION COMMANDS ---
+                        if (Raylib.IsKeyDown(KeyboardKey.LeftControl) && Raylib.IsKeyPressed(KeyboardKey.C))
+                        {
+                            if (selectedEntity != null)
+                            {
+                                copiedEntity = selectedEntity;
+                                Log($"Copied object template: '{copiedEntity.Name}' 📋");
+                            }
+                        }
+
+                        if (Raylib.IsKeyDown(KeyboardKey.LeftControl) && Raylib.IsKeyPressed(KeyboardKey.V))
+                        {
+                            if (copiedEntity != null)
+                            {
+                                PasteCopiedEntity();
+                            }
                         }
                     }
                 }
 
                 Raylib.UpdateCameraPro(ref editorCamera, movement, rotation, zoom);
             }
+        }
+
+        private void PasteCopiedEntity()
+        {
+            if (copiedEntity == null) return;
+
+            string baseName = copiedEntity.Name;
+            int trailingUnderscoreIdx = baseName.LastIndexOf('_');
+            if (trailingUnderscoreIdx != -1 && int.TryParse(baseName.Substring(trailingUnderscoreIdx + 1), out _))
+            {
+                baseName = baseName.Substring(0, trailingUnderscoreIdx);
+            }
+
+            var activeEntities = engine.CurrentScene.GetEntities();
+            int copyCount = 0;
+            string targetNewName = baseName;
+
+            while (activeEntities.Any(e => e.Name == targetNewName))
+            {
+                copyCount++;
+                targetNewName = $"{baseName}_{copyCount}";
+            }
+
+            Entity duplicatedEntity = new Entity(targetNewName);
+            duplicatedEntity.Transform.Position = copiedEntity.Transform.Position + new Vector3(0.5f, 0.0f, 0.5f);
+            duplicatedEntity.Transform.Rotation = copiedEntity.Transform.Rotation;
+            duplicatedEntity.Transform.Scale = copiedEntity.Transform.Scale;
+
+            foreach (var component in copiedEntity.GetComponents())
+            {
+                if (component is TransformComponent) continue;
+
+                if (component is MeshRendererComponent oldMesh)
+                {
+                    var newMesh = new MeshRendererComponent(oldMesh.Type);
+                    newMesh.Tint = oldMesh.Tint;
+                    newMesh.TexturePath = oldMesh.TexturePath;
+
+                    // Force buffer refresh to safely bind spatial vertex parameters back into graphics RAM
+                    newMesh.RefreshMesh();
+                    duplicatedEntity.AddComponent(newMesh);
+                }
+                else if (component is ScriptComponent oldScript)
+                {
+                    var newScript = new ScriptComponent();
+                    newScript.ScriptCode = oldScript.ScriptCode;
+                    duplicatedEntity.AddComponent(newScript);
+                }
+            }
+
+            engine.CurrentScene.AddEntity(duplicatedEntity);
+            selectedEntity = duplicatedEntity;
+            Log($"Pasted Duplicate Entity: '{duplicatedEntity.Name}'");
         }
 
         public void Begin3D()
@@ -310,60 +409,74 @@ namespace FrostEngine
             {
                 Vector3 pos = selectedEntity.Transform.Position;
                 float length = 2.0f;
-                float radius = 0.15f;
+                float radius = 0.12f;
 
-                if (Raylib.IsKeyDown(KeyboardKey.LeftShift))
+                if (currentGizmoMode == GizmoMode.Translate)
                 {
+                    // --- TRANSLATE GIZMO (Arrows) 🗺️ ---
+                    // X Axis - Red
+                    Raylib.DrawLine3D(pos, pos + new Vector3(length, 0, 0), Color.Red);
+                    Raylib.DrawCylinderEx(pos + new Vector3(length, 0, 0), pos + new Vector3(length + 0.4f, 0, 0), radius, 0.0f, 8, Color.Red);
+
+                    // Y Axis - Green
+                    Raylib.DrawLine3D(pos, pos + new Vector3(0, length, 0), Color.Green);
+                    Raylib.DrawCylinderEx(pos + new Vector3(0, length, 0), pos + new Vector3(0, length + 0.4f, 0), radius, 0.0f, 8, Color.Green);
+
+                    // Z Axis - Blue
+                    Raylib.DrawLine3D(pos, pos + new Vector3(0, 0, length), Color.Blue);
+                    Raylib.DrawCylinderEx(pos + new Vector3(0, 0, length), pos + new Vector3(0, 0, length + 0.4f), radius, 0.0f, 8, Color.Blue);
+                }
+                else if (currentGizmoMode == GizmoMode.Scale)
+                {
+                    // --- SCALE GIZMO (Lines with Cubes) 📐 ---
+                    float boxSize = 0.22f;
+
+                    // X Axis - Red
+                    Raylib.DrawLine3D(pos, pos + new Vector3(length, 0, 0), Color.Red);
+                    Raylib.DrawCube(pos + new Vector3(length, 0, 0), boxSize, boxSize, boxSize, Color.Red);
+
+                    // Y Axis - Green
+                    Raylib.DrawLine3D(pos, pos + new Vector3(0, length, 0), Color.Green);
+                    Raylib.DrawCube(pos + new Vector3(0, length, 0), boxSize, boxSize, boxSize, Color.Green);
+
+                    // Z Axis - Blue
+                    Raylib.DrawLine3D(pos, pos + new Vector3(0, 0, length), Color.Blue);
+                    Raylib.DrawCube(pos + new Vector3(0, 0, length), boxSize, boxSize, boxSize, Color.Blue);
+                }
+                else if (currentGizmoMode == GizmoMode.Rotate)
+                {
+                    // --- ROTATE GIZMO (Smooth Orthogonal Rings) 🔄 ---
                     int segments = 32;
-                    float r = 2.0f;
+
+                    // X-Ring (YZ Plane) - Red
                     for (int i = 0; i < segments; i++)
                     {
-                        float angle1 = (i / (float)segments) * MathF.PI * 2;
-                        float angle2 = ((i + 1) / (float)segments) * MathF.PI * 2;
-                        
-                        // X axis (Red) - circle in YZ plane
-                        Vector3 p1X = pos + new Vector3(0, MathF.Cos(angle1) * r, MathF.Sin(angle1) * r);
-                        Vector3 p2X = pos + new Vector3(0, MathF.Cos(angle2) * r, MathF.Sin(angle2) * r);
-                        Raylib.DrawLine3D(p1X, p2X, Color.Red);
-                        
-                        // Y axis (Green) - circle in XZ plane
-                        Vector3 p1Y = pos + new Vector3(MathF.Cos(angle1) * r, 0, MathF.Sin(angle1) * r);
-                        Vector3 p2Y = pos + new Vector3(MathF.Cos(angle2) * r, 0, MathF.Sin(angle2) * r);
-                        Raylib.DrawLine3D(p1Y, p2Y, Color.Green);
-                        
-                        // Z axis (Blue) - circle in XY plane
-                        Vector3 p1Z = pos + new Vector3(MathF.Cos(angle1) * r, MathF.Sin(angle1) * r, 0);
-                        Vector3 p2Z = pos + new Vector3(MathF.Cos(angle2) * r, MathF.Sin(angle2) * r, 0);
-                        Raylib.DrawLine3D(p1Z, p2Z, Color.Blue);
+                        float angle1 = ((float)i / segments) * MathF.PI * 2;
+                        float angle2 = ((float)(i + 1) / segments) * MathF.PI * 2;
+                        Vector3 p1 = pos + new Vector3(0, MathF.Cos(angle1) * length, MathF.Sin(angle1) * length);
+                        Vector3 p2 = pos + new Vector3(0, MathF.Cos(angle2) * length, MathF.Sin(angle2) * length);
+                        Raylib.DrawLine3D(p1, p2, Color.Red);
                     }
-                    
-                    // Add small clickable spheres along the principal drag handles
-                    Raylib.DrawSphere(pos + new Vector3(r, 0, 0), 0.2f, Color.Red);
-                    Raylib.DrawSphere(pos + new Vector3(0, r, 0), 0.2f, Color.Green);
-                    Raylib.DrawSphere(pos + new Vector3(0, 0, r), 0.2f, Color.Blue);
-                }
-                else if (Raylib.IsKeyDown(KeyboardKey.LeftControl))
-                {
-                    float cubeSize = 0.3f;
-                    Raylib.DrawLine3D(pos, pos + new Vector3(length, 0, 0), Color.Red);
-                    Raylib.DrawCube(pos + new Vector3(length, 0, 0), cubeSize, cubeSize, cubeSize, Color.Red);
 
-                    Raylib.DrawLine3D(pos, pos + new Vector3(0, length, 0), Color.Green);
-                    Raylib.DrawCube(pos + new Vector3(0, length, 0), cubeSize, cubeSize, cubeSize, Color.Green);
+                    // Y-Ring (XZ Plane) - Green
+                    for (int i = 0; i < segments; i++)
+                    {
+                        float angle1 = ((float)i / segments) * MathF.PI * 2;
+                        float angle2 = ((float)(i + 1) / segments) * MathF.PI * 2;
+                        Vector3 p1 = pos + new Vector3(MathF.Cos(angle1) * length, 0, MathF.Sin(angle1) * length);
+                        Vector3 p2 = pos + new Vector3(MathF.Cos(angle2) * length, 0, MathF.Sin(angle2) * length);
+                        Raylib.DrawLine3D(p1, p2, Color.Green);
+                    }
 
-                    Raylib.DrawLine3D(pos, pos + new Vector3(0, 0, length), Color.Blue);
-                    Raylib.DrawCube(pos + new Vector3(0, 0, length), cubeSize, cubeSize, cubeSize, Color.Blue);
-                }
-                else
-                {
-                    Raylib.DrawLine3D(pos, pos + new Vector3(length, 0, 0), Color.Red);
-                    Raylib.DrawCylinderEx(pos + new Vector3(length, 0, 0), pos + new Vector3(length + 0.5f, 0, 0), radius, 0.0f, 8, Color.Red);
-
-                    Raylib.DrawLine3D(pos, pos + new Vector3(0, length, 0), Color.Green);
-                    Raylib.DrawCylinderEx(pos + new Vector3(0, length, 0), pos + new Vector3(0, length + 0.5f, 0), radius, 0.0f, 8, Color.Green);
-
-                    Raylib.DrawLine3D(pos, pos + new Vector3(0, 0, length), Color.Blue);
-                    Raylib.DrawCylinderEx(pos + new Vector3(0, 0, length), pos + new Vector3(0, 0, length + 0.5f), radius, 0.0f, 8, Color.Blue);
+                    // Z-Ring (XY Plane) - Blue
+                    for (int i = 0; i < segments; i++)
+                    {
+                        float angle1 = ((float)i / segments) * MathF.PI * 2;
+                        float angle2 = ((float)(i + 1) / segments) * MathF.PI * 2;
+                        Vector3 p1 = pos + new Vector3(MathF.Cos(angle1) * length, MathF.Sin(angle1) * length, 0);
+                        Vector3 p2 = pos + new Vector3(MathF.Cos(angle2) * length, MathF.Sin(angle2) * length, 0);
+                        Raylib.DrawLine3D(p1, p2, Color.Blue);
+                    }
                 }
             }
         }
@@ -372,14 +485,13 @@ namespace FrostEngine
         {
             if (!themeSet) SetupUnityTheme();
 
-            // Check configuration directly out of Program Files path mapping
-            string programFilesFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"FrostEngine");
+            string programFilesFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "FrostEngine");
             string globalSettingsPath = Path.Combine(programFilesFolder, "settings.json");
 
             if (!File.Exists(globalSettingsPath))
             {
                 DrawImGuiSetupWizard(programFilesFolder, globalSettingsPath);
-                return; 
+                return;
             }
 
             DrawMainMenuBar();
@@ -389,6 +501,7 @@ namespace FrostEngine
             DrawProjectBrowser();
             if (showSettingsWindow) DrawSettingsWindow();
             if (showConsoleLog) DrawConsoleLogWindow();
+            DrawCameraSpeedOverlay();
         }
 
         private void DrawImGuiSetupWizard(string targetFolder, string targetJsonPath)
@@ -399,9 +512,8 @@ namespace FrostEngine
             ImGui.Begin("FrostEngine Setup Wizard", ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoTitleBar);
 
             ImGui.TextColored(new Vector4(0.3f, 0.8f, 0.8f, 1.0f), "=========================================");
-            // FIXED: Replaced bad emoji symbols with pristine custom unified font icon calls!
             ImGui.Text($"       {Icons.Box} WELCOME TO FROSTENGINE {Icons.Box}");
-            ImGui.Text("         by QuakeSome2000");
+            ImGui.Text("         by Chill Lounge Entertainment");
             ImGui.TextColored(new Vector4(0.3f, 0.8f, 0.8f, 1.0f), "=========================================");
             ImGui.Spacing();
 
@@ -441,11 +553,11 @@ namespace FrostEngine
 
                     var configObject = new { ProjectPath = wizardPathInput, UserName = wizardNameInput };
                     string json = System.Text.Json.JsonSerializer.Serialize(configObject, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
-                    
+
                     File.WriteAllText(targetJsonPath, json);
 
                     engine.ProjectFolder = wizardPathInput;
-                    Log("Workspace loaded safely. Global config written to Program Files folder tree.");
+                    Log("Workspace loaded safely. Global config written directly to FrostEngine folder root.");
                 }
                 catch (UnauthorizedAccessException)
                 {
@@ -478,14 +590,57 @@ namespace FrostEngine
                     if (ImGui.MenuItem("Exit")) Environment.Exit(0);
                     ImGui.EndMenu();
                 }
-                if (ImGui.BeginMenu("GameObject"))
+                if (ImGui.BeginMenu("Objects"))
                 {
-                    if (ImGui.MenuItem("Create Empty")) { var e = new Entity("New Entity"); e.Transform.Position = editorCamera.Target; engine.CurrentScene.AddEntity(e); Log("Spawned Empty Entity."); }
-                    if (ImGui.MenuItem("Create Cube")) { var e = new Entity("Cube"); e.Transform.Position = editorCamera.Target; e.AddComponent(new MeshRendererComponent(MeshType.Cube)); engine.CurrentScene.AddEntity(e); Log("Spawned Core Cube Mesh."); }
-                    if (ImGui.MenuItem("Create Sphere")) { var e = new Entity("Sphere"); e.Transform.Position = editorCamera.Target; e.AddComponent(new MeshRendererComponent(MeshType.Sphere)); engine.CurrentScene.AddEntity(e); Log("Spawned High-Gloss Sphere Primitive."); }
-                    if (ImGui.MenuItem("Create Cylinder")) { var e = new Entity("Cylinder"); e.Transform.Position = editorCamera.Target; e.AddComponent(new MeshRendererComponent(MeshType.Cylinder)); engine.CurrentScene.AddEntity(e); Log("Spawned Cylinder Primitive."); }
-                    if (ImGui.MenuItem("Create Cone")) { var e = new Entity("Cone"); e.Transform.Position = editorCamera.Target; e.AddComponent(new MeshRendererComponent(MeshType.Cone)); engine.CurrentScene.AddEntity(e); Log("Spawned Cone Primitive."); }
-                    if (ImGui.MenuItem("Create Point Light")) { var e = new Entity("Point Light"); e.Transform.Position = editorCamera.Target; e.AddComponent(new PointLightComponent()); engine.CurrentScene.AddEntity(e); Log("Spawned Point Light Entity."); }
+                    // FIX: Calculate the forward direction vector of the editor camera
+                    Vector3 camForward = Vector3.Normalize(editorCamera.Target - editorCamera.Position);
+                    // Set spawn point exactly 3 units directly in front of the camera lens position
+                    Vector3 spawnPos = editorCamera.Position + (camForward * 3.0f);
+
+                    if (ImGui.MenuItem("Create Empty"))
+                    {
+                        var e = new Entity("New Entity");
+                        e.Transform.Position = spawnPos;
+                        engine.CurrentScene.AddEntity(e);
+                        selectedEntity = e;
+                        Log("Spawned Empty Entity in front of camera.");
+                    }
+                    if (ImGui.MenuItem("Create Cube"))
+                    {
+                        var e = new Entity("Cube");
+                        e.Transform.Position = spawnPos;
+                        e.AddComponent(new MeshRendererComponent(MeshType.Cube));
+                        engine.CurrentScene.AddEntity(e);
+                        selectedEntity = e;
+                        Log("Spawned Core Cube Mesh in front of camera.");
+                    }
+                    if (ImGui.MenuItem("Create Sphere"))
+                    {
+                        var e = new Entity("Sphere");
+                        e.Transform.Position = spawnPos;
+                        e.AddComponent(new MeshRendererComponent(MeshType.Sphere));
+                        engine.CurrentScene.AddEntity(e);
+                        selectedEntity = e;
+                        Log("Spawned High-Gloss Sphere Primitive in front of camera.");
+                    }
+                    if (ImGui.MenuItem("Create Cylinder"))
+                    {
+                        var e = new Entity("Cylinder");
+                        e.Transform.Position = spawnPos;
+                        e.AddComponent(new MeshRendererComponent(MeshType.Cylinder));
+                        engine.CurrentScene.AddEntity(e);
+                        selectedEntity = e;
+                        Log("Spawned Cylinder Primitive in front of camera.");
+                    }
+                    if (ImGui.MenuItem("Create Cone"))
+                    {
+                        var e = new Entity("Cone");
+                        e.Transform.Position = spawnPos;
+                        e.AddComponent(new MeshRendererComponent(MeshType.Cone));
+                        engine.CurrentScene.AddEntity(e);
+                        selectedEntity = e;
+                        Log("Spawned Cone Primitive in front of camera.");
+                    }
                     ImGui.EndMenu();
                 }
                 ImGui.EndMainMenuBar();
@@ -552,6 +707,11 @@ namespace FrostEngine
 
                 if (ImGui.BeginPopupContextItem())
                 {
+                    if (ImGui.Selectable($"{Icons.Save} Copy Object"))
+                    {
+                        copiedEntity = entity;
+                        Log($"Copied object template: '{copiedEntity.Name}'");
+                    }
                     if (ImGui.Selectable($"{Icons.Trash} Delete"))
                     {
                         Log($"Removed Entity: {entity.Name}");
@@ -561,6 +721,23 @@ namespace FrostEngine
                     ImGui.EndPopup();
                 }
             }
+
+            if (ImGui.BeginPopupContextWindow("HierarchyBlankContext", ImGuiPopupFlags.MouseButtonRight | ImGuiPopupFlags.NoOpenOverItems))
+            {
+                if (copiedEntity != null)
+                {
+                    if (ImGui.Selectable("Paste Object"))
+                    {
+                        PasteCopiedEntity();
+                    }
+                }
+                else
+                {
+                    ImGui.TextDisabled("Nothing Copied");
+                }
+                ImGui.EndPopup();
+            }
+
             ImGui.End();
         }
 
@@ -601,7 +778,13 @@ namespace FrostEngine
                         {
                             engine.CurrentScene = SceneSerializer.Load(file);
                             selectedEntity = null;
-                            Log($"Loaded active scene array sequence file maps via: {fileName}");
+
+                            // Re-bind all loaded visual model references back onto RAM
+                            foreach (var entity in engine.CurrentScene.GetEntities())
+                            {
+                                entity.GetComponent<MeshRendererComponent>()?.RefreshMesh();
+                            }
+                            Log($"Loaded active scene maps via: {fileName}");
                         }
                     }
 
@@ -616,7 +799,9 @@ namespace FrostEngine
                         ImGui.SameLine(300);
                         if (ImGui.Button("Instantiate##" + fileName))
                         {
-                            engine.CurrentScene.AddEntity(SceneSerializer.LoadPrefab(file));
+                            var instantiated = SceneSerializer.LoadPrefab(file);
+                            instantiated.GetComponent<MeshRendererComponent>()?.RefreshMesh();
+                            engine.CurrentScene.AddEntity(instantiated);
                             Log($"Instantiated prefab from: {fileName}");
                         }
                     }
@@ -636,11 +821,22 @@ namespace FrostEngine
 
             if (selectedEntity != null)
             {
-                string name = selectedEntity.Name;
-                if (ImGui.InputText("Name", ref name, 100))
+                string nameBuffer = selectedEntity.Name;
+                // FIXED: Isolated typing buffer preventing blank text naming crashes
+                if (ImGui.InputText("Name", ref nameBuffer, 100, ImGuiInputTextFlags.EnterReturnsTrue))
                 {
-                    selectedEntity.Name = name;
+                    if (!string.IsNullOrWhiteSpace(nameBuffer))
+                    {
+                        string oldName = selectedEntity.Name;
+                        selectedEntity.Name = nameBuffer.Trim();
+                        Log($"Renamed Entity: '{oldName}' to '{selectedEntity.Name}'");
+                    }
+                    else
+                    {
+                        Log("Warning: Object name cannot be completely empty!");
+                    }
                 }
+                ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1.0f), "Press [Enter] to confirm renaming");
 
                 ImGui.Separator();
 
@@ -664,6 +860,7 @@ namespace FrostEngine
                             if (ImGui.Combo("Type", ref currentType, types, types.Length))
                             {
                                 meshRenderer.Type = (MeshType)currentType;
+                                meshRenderer.RefreshMesh(); // Dynamic visual regeneration link
                             }
 
                             Vector4 color = new Vector4(meshRenderer.Tint.R / 255f, meshRenderer.Tint.G / 255f, meshRenderer.Tint.B / 255f, meshRenderer.Tint.A / 255f);
@@ -672,25 +869,53 @@ namespace FrostEngine
                                 meshRenderer.Tint = new Color((byte)(color.X * 255), (byte)(color.Y * 255), (byte)(color.Z * 255), (byte)(color.W * 255));
                             }
 
-                            var files = Directory.GetFiles(engine.ProjectFolder, "*.*")
-                                .Where(s => s.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || s.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase))
-                                .ToArray();
-
-                            string currentFile = Path.GetFileName(meshRenderer.TexturePath ?? "");
-                            if (string.IsNullOrEmpty(currentFile)) currentFile = "None";
-
-                            if (ImGui.BeginCombo("Texture", currentFile))
+                            // Texture dropdown selector
+                            string assetsDir = Path.Combine(engine.ProjectFolder, "assets");
+                            if (!Directory.Exists(assetsDir))
                             {
-                                if (ImGui.Selectable("None", currentFile == "None")) meshRenderer.TexturePath = "";
-                                foreach (var f in files)
+                                try { Directory.CreateDirectory(assetsDir); } catch { }
+                            }
+
+                            List<string> texFiles = new List<string> { "None" };
+                            if (Directory.Exists(assetsDir))
+                            {
+                                try
                                 {
-                                    string fname = Path.GetFileName(f);
-                                    if (ImGui.Selectable(fname, currentFile == fname))
+                                    var files = Directory.GetFiles(assetsDir, "*.*")
+                                        .Where(f => f.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
+                                                    f.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                                                    f.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase) ||
+                                                    f.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase) ||
+                                                    f.EndsWith(".tga", StringComparison.OrdinalIgnoreCase))
+                                        .Select(Path.GetFileName)
+                                        .ToList();
+                                    foreach (var file in files)
                                     {
-                                        meshRenderer.TexturePath = f;
+                                        if (file != null) texFiles.Add(file);
                                     }
                                 }
-                                ImGui.EndCombo();
+                                catch (Exception ex)
+                                {
+                                    Log($"Error scanning assets: {ex.Message}");
+                                }
+                            }
+
+                            string currentTex = meshRenderer.TexturePath ?? "None";
+                            int selectedIdx = texFiles.IndexOf(currentTex);
+                            if (selectedIdx == -1) selectedIdx = 0; // fallback to "None"
+
+                            string[] texArray = texFiles.ToArray();
+                            if (ImGui.Combo("Texture", ref selectedIdx, texArray, texArray.Length))
+                            {
+                                if (selectedIdx == 0)
+                                {
+                                    meshRenderer.TexturePath = null;
+                                }
+                                else
+                                {
+                                    meshRenderer.TexturePath = texArray[selectedIdx];
+                                }
+                                meshRenderer.RefreshMesh();
                             }
                         }
                     }
@@ -699,15 +924,6 @@ namespace FrostEngine
                         if (ImGui.CollapsingHeader("Script", ImGuiTreeNodeFlags.DefaultOpen))
                         {
                             ImGui.InputTextMultiline("Code", ref scriptComp.ScriptCode, 10000, new Vector2(-1, 200));
-                        }
-                    }
-                    else if (component is PointLightComponent lightComp)
-                    {
-                        if (ImGui.CollapsingHeader("Point Light", ImGuiTreeNodeFlags.DefaultOpen))
-                        {
-                            ImGui.ColorEdit3("Color", ref lightComp.Color);
-                            ImGui.DragFloat("Intensity", ref lightComp.Intensity, 0.1f, 0.0f, 100.0f);
-                            ImGui.DragFloat("Range", ref lightComp.Range, 0.5f, 0.1f, 1000.0f);
                         }
                     }
                 }
@@ -732,17 +948,16 @@ namespace FrostEngine
                     if (ImGui.MenuItem("Mesh Renderer"))
                     {
                         if (selectedEntity.GetComponent<MeshRendererComponent>() == null)
-                            selectedEntity.AddComponent(new MeshRendererComponent(MeshType.Cube));
+                        {
+                            var mr = new MeshRendererComponent(MeshType.Cube);
+                            mr.RefreshMesh();
+                            selectedEntity.AddComponent(mr);
+                        }
                     }
                     if (ImGui.MenuItem("Script Component"))
                     {
                         if (selectedEntity.GetComponent<ScriptComponent>() == null)
                             selectedEntity.AddComponent(new ScriptComponent());
-                    }
-                    if (ImGui.MenuItem("Point Light"))
-                    {
-                        if (selectedEntity.GetComponent<PointLightComponent>() == null)
-                            selectedEntity.AddComponent(new PointLightComponent());
                     }
                     ImGui.EndPopup();
                 }
@@ -752,41 +967,141 @@ namespace FrostEngine
 
         private void DrawSettingsWindow()
         {
-            ImGui.SetNextWindowPos(new Vector2(Raylib.GetScreenWidth() / 2f - 150, Raylib.GetScreenHeight() / 2f - 250), ImGuiCond.FirstUseEver);
-            ImGui.SetNextWindowSize(new Vector2(300, 450), ImGuiCond.FirstUseEver);
-
-            ImGui.Begin($"{Icons.Settings} Settings & Lighting", ref showSettingsWindow);
-
-            if (ImGui.CollapsingHeader("Interface Customization", ImGuiTreeNodeFlags.DefaultOpen))
+            ImGui.SetNextWindowSize(new Vector2(550, 420), ImGuiCond.FirstUseEver);
+            if (!ImGui.Begin($"{Icons.Settings} Editor Preferences", ref showSettingsWindow, ImGuiWindowFlags.NoCollapse))
             {
-                ImGui.Checkbox($"{Icons.Terminal} Enable Dev Console Window", ref showConsoleLog);
+                ImGui.End();
+                return;
             }
 
-            if (ImGui.CollapsingHeader("Ambient Light", ImGuiTreeNodeFlags.DefaultOpen))
+            if (ImGui.BeginTabBar("EditorPreferencesTabs"))
             {
-                ImGui.ColorEdit3("Ambient Color", ref Lighting.AmbientColor);
-            }
-
-            if (ImGui.CollapsingHeader("Directional Light", ImGuiTreeNodeFlags.DefaultOpen))
-            {
-                ImGui.DragFloat3("Direction", ref Lighting.LightDirection, 0.05f, -1.0f, 1.0f);
-                ImGui.ColorEdit3("Light Color", ref Lighting.LightColor);
-            }
-
-            if (ImGui.CollapsingHeader("Environment", ImGuiTreeNodeFlags.DefaultOpen))
-            {
-                Vector4 sky = new Vector4(Lighting.SkyColor.R / 255f, Lighting.SkyColor.G / 255f, Lighting.SkyColor.B / 255f, Lighting.SkyColor.A / 255f);
-                if (ImGui.ColorEdit4("Sky Color", ref sky))
+                // --- TAB 1: GENERAL INTERFACE ---
+                if (ImGui.BeginTabItem("General & UI 🖥️"))
                 {
-                    Lighting.SkyColor = new Color((byte)(sky.X * 255), (byte)(sky.Y * 255), (byte)(sky.Z * 255), (byte)(sky.W * 255));
+                    ImGui.Spacing();
+                    ImGui.TextDisabled("Application Workspace Layout Settings");
+                    ImGui.Separator();
+                    ImGui.Spacing();
+
+                    // Auto-saves instantly whenever the toggle changes
+                    if (ImGui.Checkbox("Enable Live Diagnostic Console Window", ref showConsoleLog))
+                    {
+                        SaveSettings();
+                    }
+
+                    ImGui.Spacing();
+                    ImGui.Text("Active Project Workspace Directory:");
+                    ImGui.TextColored(new Vector4(0.3f, 0.8f, 0.8f, 1.0f), engine.ProjectFolder);
+
+                    ImGui.EndTabItem();
                 }
+
+                // --- TAB 2: VIEWPORT CAMERA ---
+                if (ImGui.BeginTabItem("Viewport Camera 📹"))
+                {
+                    ImGui.Spacing();
+                    ImGui.TextDisabled("Editor Viewport Lens Properties");
+                    ImGui.Separator();
+                    ImGui.Spacing();
+
+                    bool cameraPropsChanged = false;
+
+                    if (ImGui.SliderFloat("Field of View (FOV)", ref editorCamera.FovY, 10.0f, 120.0f, "%.0f°"))
+                    {
+                        cameraPropsChanged = true;
+                    }
+                    if (ImGui.SliderFloat("Base Flying Speed", ref cameraSpeed, 0.05f, 2.0f, "%.2f"))
+                    {
+                        cameraPropsChanged = true;
+                    }
+
+                    // Defer saving until the user finishes sliding to avoid clogging up file writes
+                    if (cameraPropsChanged && ImGui.IsItemDeactivatedAfterEdit())
+                    {
+                        SaveSettings();
+                    }
+
+                    ImGui.Spacing();
+                    ImGui.TextWrapped("Tip: Hold [Left Shift] while manipulating the camera viewport vectors to activate the quick flight multiplier.");
+
+                    ImGui.EndTabItem();
+                }
+
+                // --- TAB 3: REBINDABLE KEYBINDS ---
+                if (ImGui.BeginTabItem("Keybinds Configuration 🎹"))
+                {
+                    ImGui.Spacing();
+                    ImGui.TextDisabled("Configure custom workspace hotkey bindings below:");
+                    ImGui.Spacing();
+
+                    if (ImGui.BeginTable("KeybindsEditorTable", 2, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg))
+                    {
+                        ImGui.TableSetupColumn("Workspace Action Command", ImGuiTableColumnFlags.WidthFixed, 260f);
+                        ImGui.TableSetupColumn("Assigned Application Input");
+                        ImGui.TableHeadersRow();
+
+                        ImGui.TableNextRow();
+                        ImGui.TableSetColumnIndex(0); ImGui.Text("Gizmo Translation Mode");
+                        ImGui.TableSetColumnIndex(1); DrawKeySelector("##KeyTranslate", ref keyTranslate);
+
+                        ImGui.TableNextRow();
+                        ImGui.TableSetColumnIndex(0); ImGui.Text("Gizmo Rotation Mode");
+                        ImGui.TableSetColumnIndex(1); DrawKeySelector("##KeyRotate", ref keyRotate);
+
+                        ImGui.TableNextRow();
+                        ImGui.TableSetColumnIndex(0); ImGui.Text("Gizmo Scaling Mode");
+                        ImGui.TableSetColumnIndex(1); DrawKeySelector("##KeyScale", ref keyScale);
+
+                        ImGui.TableNextRow();
+                        ImGui.TableSetColumnIndex(0); ImGui.Text("Focus Viewport on Object");
+                        ImGui.TableSetColumnIndex(1); DrawKeySelector("##KeyFocus", ref keyFocus);
+
+                        ImGui.TableNextRow();
+                        ImGui.TableSetColumnIndex(0); ImGui.Text("Delete Selected Entity");
+                        ImGui.TableSetColumnIndex(1); DrawKeySelector("##KeyDelete", ref keyDelete);
+
+                        ImGui.EndTable();
+                    }
+
+                    ImGui.Spacing();
+                    ImGui.Separator();
+                    ImGui.TextDisabled("Protected Global OS Modifiers:");
+                    ImGui.BulletText("Copy Selection Clipboard: [Left Ctrl] + [C]");
+                    ImGui.BulletText("Paste Selection Clipboard: [Left Ctrl] + [V]");
+
+                    ImGui.EndTabItem();
+                }
+
+                ImGui.EndTabBar();
             }
 
-            if (ImGui.CollapsingHeader("Editor Camera", ImGuiTreeNodeFlags.DefaultOpen))
-            {
-                ImGui.DragFloat("FOV", ref editorCamera.FovY, 1.0f, 10.0f, 120.0f);
-            }
             ImGui.End();
+        }
+
+        private void DrawKeySelector(string IMGUI_ID, ref KeyboardKey inputBinding)
+        {
+            string[] visibleOptions = { "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "Delete", "Space" };
+            KeyboardKey[] internalValues = {
+        KeyboardKey.A, KeyboardKey.B, KeyboardKey.C, KeyboardKey.D, KeyboardKey.E, KeyboardKey.F, KeyboardKey.G, KeyboardKey.H,
+        KeyboardKey.I, KeyboardKey.J, KeyboardKey.K, KeyboardKey.L, KeyboardKey.M, KeyboardKey.N, KeyboardKey.O, KeyboardKey.P,
+        KeyboardKey.Q, KeyboardKey.R, KeyboardKey.S, KeyboardKey.T, KeyboardKey.U, KeyboardKey.V, KeyboardKey.W, KeyboardKey.X,
+        KeyboardKey.Y, KeyboardKey.Z, KeyboardKey.Delete, KeyboardKey.Space
+    };
+
+            int indexSelection = Array.IndexOf(internalValues, inputBinding);
+            if (indexSelection == -1) indexSelection = 0;
+
+            ImGui.PushItemWidth(-1);
+            if (ImGui.Combo(IMGUI_ID, ref indexSelection, visibleOptions, visibleOptions.Length))
+            {
+                inputBinding = internalValues[indexSelection];
+                Log($"Updated keybinding preference to: {visibleOptions[indexSelection]} ⌨️");
+
+                // AUTO-SAVE CHANGES! 💾
+                SaveSettings();
+            }
+            ImGui.PopItemWidth();
         }
 
         private void DrawConsoleLogWindow()
@@ -817,6 +1132,116 @@ namespace FrostEngine
 
             ImGui.EndChild();
             ImGui.End();
+        }
+
+        private void DrawCameraSpeedOverlay()
+        {
+            float windowWidth = 200;
+            float windowHeight = 45;
+
+            Vector2 position = new Vector2(
+                Raylib.GetScreenWidth() - windowWidth - 10,
+                Raylib.GetScreenHeight() - windowHeight - 10
+            );
+
+            ImGui.SetNextWindowPos(position, ImGuiCond.Always);
+            ImGui.SetNextWindowSize(new Vector2(windowWidth, windowHeight), ImGuiCond.Always);
+
+            ImGuiWindowFlags flags = ImGuiWindowFlags.NoTitleBar |
+                                     ImGuiWindowFlags.NoResize |
+                                     ImGuiWindowFlags.NoMove |
+                                     ImGuiWindowFlags.NoScrollbar |
+                                     ImGuiWindowFlags.NoSavedSettings;
+
+            ImGui.Begin("Camera Speed Overlay", flags);
+
+            ImGui.PushItemWidth(-1);
+            ImGui.SliderFloat("##CamSpeed", ref cameraSpeed, 0.05f, 2.0f, "Speed: %.2f");
+            ImGui.PopItemWidth();
+
+            ImGui.End();
+        }
+        private string GetSettingsFilePath()
+        {
+            // Saves 'editor_config.json' safely inside your active engine project folder! 📁
+            return Path.Combine(engine.ProjectFolder, "editor_config.json");
+        }
+
+        public void SaveSettings()
+        {
+            try
+            {
+                var settingsData = new EditorSettings
+                {
+                    ShowConsoleLog = this.showConsoleLog,
+                    CameraFov = this.editorCamera.FovY,
+                    CameraSpeed = this.cameraSpeed,
+                    KeyTranslate = (int)this.keyTranslate,
+                    KeyRotate = (int)this.keyRotate,
+                    KeyScale = (int)this.keyScale,
+                    KeyFocus = (int)this.keyFocus,
+                    KeyDelete = (int)this.keyDelete
+                };
+
+                var options = new JsonSerializerOptions { WriteIndented = true };
+                string jsonString = JsonSerializer.Serialize(settingsData, options);
+
+                File.WriteAllText(GetSettingsFilePath(), jsonString);
+                Log("Editor preferences successfully saved to disk! 💾");
+            }
+            catch (Exception ex)
+            {
+                Log($"[Error] Failed to save editor preferences: {ex.Message} ❌");
+            }
+        }
+
+        public void LoadSettings()
+        {
+            try
+            {
+                string filePath = GetSettingsFilePath();
+                if (!File.Exists(filePath))
+                {
+                    Log("No existing preference file found. Using default configurations. ⚙️");
+                    return;
+                }
+
+                string jsonString = File.ReadAllText(filePath);
+                var settingsData = JsonSerializer.Deserialize<EditorSettings>(jsonString);
+
+                if (settingsData != null)
+                {
+                    this.showConsoleLog = settingsData.ShowConsoleLog;
+                    this.editorCamera.FovY = settingsData.CameraFov;
+                    this.cameraSpeed = settingsData.CameraSpeed;
+                    this.keyTranslate = (KeyboardKey)settingsData.KeyTranslate;
+                    this.keyRotate = (KeyboardKey)settingsData.KeyRotate;
+                    this.keyScale = (KeyboardKey)settingsData.KeyScale;
+                    this.keyFocus = (KeyboardKey)settingsData.KeyFocus;
+                    this.keyDelete = (KeyboardKey)settingsData.KeyDelete;
+
+                    Log("Editor preferences successfully loaded! ⚙️");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"[Error] Failed to load editor preferences: {ex.Message} ❌");
+            }
+        }
+
+        public Editor(Engine engine)
+        {
+            this.engine = engine;
+
+            // Your existing setup camera code...
+            this.editorCamera = new Camera3D();
+            this.editorCamera.Position = new Vector3(4, 4, 4);
+            this.editorCamera.Target = Vector3.Zero;
+            this.editorCamera.Up = new Vector3(0, 1, 0);
+            this.editorCamera.FovY = 60.0f;
+            this.editorCamera.Projection = CameraProjection.Perspective;
+
+            LoadSettings();
         }
     }
 }
